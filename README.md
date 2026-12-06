@@ -1,6 +1,7 @@
 # JpegNoise for AviUtl2
 
-ToTTi氏の [jpegScript](https://github.com/Totti95U/jpegScript) をAviUtl2（ExEdit2）向けに移植・最適化したスクリプトです。 
+ToTTi氏の [jpegScript](https://github.com/Totti95U/jpegScript) をAviUtl2（ExEdit2）向けに移植・最適化したスクリプトです。  
+HLSLのコンピュートシェーダー（Compute Shader）を用いてGPU上で高速に処理を行います。  
 なお、本スクリプトのHLSLへの移植およびコードの最適化には生成AIを利用しています。
 
 ## 機能概要
@@ -16,7 +17,8 @@ JPEG圧縮特有のブロックノイズや色のにじみ（不可逆圧縮劣�
 
 ### 圧縮設定
 * **品質** (0 - 100)  
-  圧縮の品質を指定します。値を下げるほど量子化ステップが粗くなり、ブロックノイズや色の劣化が強くなります。
+  圧縮の品質を指定します。値を下げるほど量子化ステップが粗くなり、ブロックノイズや色の劣化が強くなります（100で最小ステップになります）。  
+  ※標準JPEG準拠のDCTスケーリングを採用しているため、元の `jpegScript` と比べて同じ数値でも強めに劣化がかかります。弱めにかけたい場合は `75 - 100` 付近での調整がおすすめです。
 * **インターレース** (1 - 64)  
   保持するDCT高周波成分のしきい値です。64ですべての成分を使用し、値を小さくするほど低周波成分のみが残りディテールが削ぎ落とされます。
 * **透明度も圧縮** [チェックボックス]  
@@ -30,12 +32,16 @@ JPEG圧縮特有のブロックノイズや色のにじみ（不可逆圧縮劣�
 
 ## 配置場所
 
-※ `ProgramData\aviutl2\Script\` 直下、またはその1階層下のフォルダに配置してください。
+`JpegNoise.anm2` を `ProgramData\aviutl2\Script\` 直下、またはその1階層下のフォルダに配置してください。  
+エフェクト一覧では「加工」カテゴリに表示されます。
 
 ## クレジット・ライセンス
 
-本スクリプトのJPEG圧縮・YUV変換アルゴリズムは、ToTTi氏の `jpegScript` をベースにしています。
+本スクリプトは MIT License のもとで公開されています。詳細は [LICENSE](LICENSE) をご覧ください。  
+JPEG圧縮・YUV変換アルゴリズムは、ToTTi氏の `jpegScript` をベースにしています。
 
-* Original Author: ToTTi (MIT License)
-* Repository: https://github.com/Totti95U/jpegScript
+* Original Author: ToTTi (MIT License)  
+  https://github.com/Totti95U/jpegScript
+* AviUtl2 Port: SagyouDarui900  
+  https://github.com/SagyouDarui900/JPEGNoise_AviUtl2
 * 移植・最適化: 生成AIを利用

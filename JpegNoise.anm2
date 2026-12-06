@@ -24,8 +24,8 @@ Texture2D<float4> texIn : register(t0);
 RWTexture2D<float4> texOut : register(u0);
 
 cbuffer Params : register(b0) {
-    float4 p_params; // x: quality, y: interlace, z: compress_alpha, w: block_scale
-    float4 p_grid;   // x: shift_x, y: shift_y, z: obj_alpha, w: unused
+    float4 p_params; // x: interlace, y: compress_alpha, z: block_scale, w: unused
+    float4 p_quant;  // x: q_mul, y: q_add, zw: unused
     float4 p_res;    // xy: img_size (w, h), zw: offset (x, y)
 };
 
@@ -62,29 +62,32 @@ static const float Q_UV[64] = {
     99, 99, 99, 99, 99, 99, 99, 99
 };
 
+// 正規直交 1D-DCT/IDCT 基底テーブル: 0.5 * c(u) * cos((2*x + 1) * u * PI / 16)
 static const float COS_TBL[8][8] = {
-    { 1.00000000,  1.00000000,  1.00000000,  1.00000000,  1.00000000,  1.00000000,  1.00000000,  1.00000000 },
-    { 0.98078528,  0.83146961,  0.55557023,  0.19509032, -0.19509032, -0.55557023, -0.83146961, -0.98078528 },
-    { 0.92387953,  0.38268343, -0.38268343, -0.92387953, -0.92387953, -0.38268343,  0.38268343,  0.92387953 },
-    { 0.83146961, -0.19509032, -0.98078528, -0.55557023,  0.55557023,  0.98078528,  0.19509032, -0.83146961 },
-    { 0.70710678, -0.70710678, -0.70710678,  0.70710678,  0.70710678, -0.70710678, -0.70710678,  0.70710678 },
-    { 0.55557023, -0.98078528,  0.19509032,  0.83146961, -0.83146961, -0.19509032,  0.98078528, -0.55557023 },
-    { 0.38268343, -0.92387953,  0.92387953, -0.38268343, -0.38268343,  0.92387953, -0.92387953,  0.38268343 },
-    { 0.19509032, -0.55557023,  0.83146961, -0.98078528,  0.98078528, -0.83146961,  0.55557023, -0.19509032 }
+    {  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339 },
+    {  0.49039264,  0.41573481,  0.27778512,  0.09754516, -0.09754516, -0.27778512, -0.41573481, -0.49039264 },
+    {  0.46193977,  0.19134172, -0.19134172, -0.46193977, -0.46193977, -0.19134172,  0.19134172,  0.46193977 },
+    {  0.41573481, -0.09754516, -0.49039264, -0.27778512,  0.27778512,  0.49039264,  0.09754516, -0.41573481 },
+    {  0.35355339, -0.35355339, -0.35355339,  0.35355339,  0.35355339, -0.35355339, -0.35355339,  0.35355339 },
+    {  0.27778512, -0.49039264,  0.09754516,  0.41573481, -0.41573481, -0.09754516,  0.49039264, -0.27778512 },
+    {  0.19134172, -0.46193977,  0.46193977, -0.19134172, -0.19134172,  0.46193977, -0.46193977,  0.19134172 },
+    {  0.09754516, -0.27778512,  0.41573481, -0.49039264,  0.49039264, -0.41573481,  0.27778512, -0.09754516 }
 };
 
-groupshared float4 s_data[8][8];
-groupshared float4 s_temp[8][8];
-groupshared float  s_orig_a[8][8];
+groupshared float3 s_data[8][8];
+groupshared float3 s_temp[8][8];
+groupshared float  s_a_data[8][8];
+groupshared float  s_a_temp[8][8];
 
 [numthreads(8, 8, 1)]
 void jpeg_cs(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     uint lx = gtid.x;
     uint ly = gtid.y;
-    uint scale = (uint)max(1.0, p_params.w);
+    uint scale = (uint)p_params.z;
     uint half_scale = scale >> 1u;
+    bool compress_alpha = (p_params.y > 0.5);
 
-    // 1. 各スレッドが対応ピクセルをロードして YUVA 変換
+    // 1. 各スレッドが対応ピクセルをロードして YUV 変換
     int2 sample_pos = (int2(gid.xy) * 8 + int2(lx, ly)) * (int)scale - int2(p_res.zw) + (int)half_scale;
     sample_pos = clamp(sample_pos, int2(0, 0), int2(p_res.xy) - 1);
 
@@ -97,86 +100,117 @@ void jpeg_cs(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, ui
     float in_g = color.g * 255.0;
     float in_b = color.b * 255.0;
 
-    // C++ 原作準拠の RGB -> YUVA 変換 (U: Cr/2, V: Cb/2)
+    // C++ 原作準拠の RGB -> YUV 変換 (U: Cr/2, V: Cb/2, オフセット相殺済み)
     float y_val =  0.299 * in_r + 0.587 * in_g + 0.114 * in_b;
-    float u_val = (0.500 * in_r - 0.419 * in_g - 0.081 * in_b + 128.0) * 0.5;
-    float v_val = (-0.169 * in_r - 0.332 * in_g + 0.500 * in_b + 128.0) * 0.5;
-    float a_val = color.a * 255.0;
+    float u_val = (0.500 * in_r - 0.419 * in_g - 0.081 * in_b) * 0.5;
+    float v_val = (-0.169 * in_r - 0.332 * in_g + 0.500 * in_b) * 0.5;
+    float orig_a = color.a * 255.0;
 
-    s_data[ly][lx] = float4(y_val, u_val, v_val, a_val);
-    s_orig_a[ly][lx] = a_val;
+    s_data[ly][lx] = float3(y_val, u_val, v_val);
+    if (compress_alpha) {
+        s_a_data[ly][lx] = orig_a;
+    }
 
     GroupMemoryBarrierWithGroupSync();
 
     // 2. 1D-FDCT (X軸方向並列計算)
-    float4 sum_x = float4(0.0, 0.0, 0.0, 0.0);
+    float3 sum_x = float3(0.0, 0.0, 0.0);
     [unroll]
     for (uint tx = 0u; tx < 8u; ++tx) {
-        float c = COS_TBL[lx][tx];
-        float4 p = s_data[ly][tx];
-        sum_x.x += p.x * c;
-        sum_x.y += (p.y - 64.0) * c;
-        sum_x.z += (p.z - 64.0) * c;
-        sum_x.w += p.w * c;
+        sum_x += s_data[ly][tx] * COS_TBL[lx][tx];
     }
     s_temp[ly][lx] = sum_x;
+
+    if (compress_alpha) {
+        float sum_xa = 0.0;
+        [unroll]
+        for (uint tx_a = 0u; tx_a < 8u; ++tx_a) {
+            sum_xa += s_a_data[ly][tx_a] * COS_TBL[lx][tx_a];
+        }
+        s_a_temp[ly][lx] = sum_xa;
+    }
 
     GroupMemoryBarrierWithGroupSync();
 
     // 3. 1D-FDCT (Y軸方向並列計算) ＆ 量子化
     uint coeff_idx = lx + ly * 8u;
     uint rank = zigzag[coeff_idx];
-    uint max_f = (uint)p_params.y;
+    uint max_f = (uint)p_params.x;
 
     if (rank >= max_f) {
-        s_data[ly][lx] = float4(0.0, 0.0, 0.0, 0.0);
+        s_data[ly][lx] = float3(0.0, 0.0, 0.0);
+        if (compress_alpha) {
+            s_a_data[ly][lx] = 0.0;
+        }
     } else {
-        float4 sum_y = float4(0.0, 0.0, 0.0, 0.0);
+        float3 freq = float3(0.0, 0.0, 0.0);
         [unroll]
         for (uint ty = 0u; ty < 8u; ++ty) {
-            sum_y += s_temp[ty][lx] * COS_TBL[ly][ty];
+            freq += s_temp[ty][lx] * COS_TBL[ly][ty];
         }
 
-        float cu = (lx == 0u) ? 0.70710678 : 1.0;
-        float cv = (ly == 0u) ? 0.70710678 : 1.0;
-        float factor = 0.25 * cu * cv;
-        float4 freq = sum_y * factor;
+        // C++ 原作の線形補間量子化テーブル式 (Q * q_mul + q_add)
+        float s_y  = max(1.0, Q_Y[coeff_idx]  * p_quant.x + p_quant.y);
+        float s_uv = max(1.0, Q_UV[coeff_idx] * p_quant.x + p_quant.y);
+        float inv_s_y  = 1.0 / s_y;
+        float inv_s_uv = 1.0 / s_uv;
 
-        // C++ 原作の線形補間量子化テーブル式
-        float q = p_params.x;
-        float s_y  = max(1.0, 0.02 * (1.0 - Q_Y[coeff_idx]) * q + 2.0 * Q_Y[coeff_idx] - 1.0);
-        float s_uv = max(1.0, 0.02 * (1.0 - Q_UV[coeff_idx]) * q + 2.0 * Q_UV[coeff_idx] - 1.0);
-        float4 quant_step = float4(s_y, s_uv, s_uv, s_y);
+        float3 quant_step = float3(s_y, s_uv, s_uv);
+        float3 inv_quant  = float3(inv_s_y, inv_s_uv, inv_s_uv);
+        s_data[ly][lx] = round(freq * inv_quant) * quant_step;
 
-        s_data[ly][lx] = round(freq / quant_step) * quant_step;
+        if (compress_alpha) {
+            float freq_a = 0.0;
+            [unroll]
+            for (uint ty_a = 0u; ty_a < 8u; ++ty_a) {
+                freq_a += s_a_temp[ty_a][lx] * COS_TBL[ly][ty_a];
+            }
+            s_a_data[ly][lx] = round(freq_a * inv_s_y) * s_y;
+        }
     }
 
     GroupMemoryBarrierWithGroupSync();
 
     // 4. 1D-IDCT (Y軸方向並列計算)
-    float4 iy = float4(0.0, 0.0, 0.0, 0.0);
+    float3 iy = float3(0.0, 0.0, 0.0);
     [unroll]
     for (uint v = 0u; v < 8u; ++v) {
-        float cv = (v == 0u) ? 0.70710678 : 1.0;
-        iy += s_data[v][lx] * (cv * COS_TBL[v][ly]);
+        iy += s_data[v][lx] * COS_TBL[v][ly];
     }
     s_temp[ly][lx] = iy;
+
+    if (compress_alpha) {
+        float ia = 0.0;
+        [unroll]
+        for (uint v_a = 0u; v_a < 8u; ++v_a) {
+            ia += s_a_data[v_a][lx] * COS_TBL[v_a][ly];
+        }
+        s_a_temp[ly][lx] = ia;
+    }
 
     GroupMemoryBarrierWithGroupSync();
 
     // 5. 1D-IDCT (X軸方向並列計算)
-    float4 out_val = float4(0.0, 0.0, 0.0, 0.0);
+    float3 out_yuv = float3(0.0, 0.0, 0.0);
     [unroll]
     for (uint u = 0u; u < 8u; ++u) {
-        float cu = (u == 0u) ? 0.70710678 : 1.0;
-        out_val += s_temp[ly][u] * (cu * COS_TBL[u][lx]);
+        out_yuv += s_temp[ly][u] * COS_TBL[u][lx];
     }
 
-    // 6. スケール復元と YUVA -> RGB 変換 (C++ 原作準拠)
-    float y_out = out_val.x * 0.25;
-    float u_out = 2.0 * (out_val.y * 0.25 + 64.0) - 128.0;
-    float v_out = 2.0 * (out_val.z * 0.25 + 64.0) - 128.0;
-    float a_out = (p_params.z > 0.5) ? (out_val.w * 0.25) : s_orig_a[ly][lx];
+    float a_out = orig_a;
+    if (compress_alpha) {
+        float oa = 0.0;
+        [unroll]
+        for (uint u_a = 0u; u_a < 8u; ++u_a) {
+            oa += s_a_temp[ly][u_a] * COS_TBL[u_a][lx];
+        }
+        a_out = oa;
+    }
+
+    // 6. スケール復元と YUV -> RGB 変換 (C++ 原作準拠)
+    float y_out = out_yuv.x;
+    float u_out = out_yuv.y * 2.0;
+    float v_out = out_yuv.z * 2.0;
 
     float out_r = y_out + 1.402 * u_out;
     float out_g = y_out - 0.714 * u_out - 0.344 * v_out;
@@ -186,19 +220,26 @@ void jpeg_cs(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, ui
     result.r = saturate(out_r / 255.0);
     result.g = saturate(out_g / 255.0);
     result.b = saturate(out_b / 255.0);
-    result.a = saturate(a_out / 255.0) * p_grid.z;
+    result.a = saturate(a_out / 255.0);
 
     result.rgb *= result.a;
 
     // 7. 出力テクスチャへの書き込み (ブロック倍率対応)
     int2 base_out = (int2(gid.xy) * 8 + int2(lx, ly)) * (int)scale - int2(p_res.zw);
-    [loop]
-    for (uint dy = 0u; dy < scale; ++dy) {
+    if (scale == 1u) {
+        if (base_out.x >= 0 && base_out.y >= 0 && base_out.x < (int)p_res.x && base_out.y < (int)p_res.y) {
+            texOut[base_out] = result;
+        }
+    } else {
+        int x0 = max(0, base_out.x);
+        int y0 = max(0, base_out.y);
+        int x1 = min((int)p_res.x, base_out.x + (int)scale);
+        int y1 = min((int)p_res.y, base_out.y + (int)scale);
         [loop]
-        for (uint dx = 0u; dx < scale; ++dx) {
-            int2 write_pos = base_out + int2((int)dx, (int)dy);
-            if (write_pos.x >= 0 && write_pos.y >= 0 && write_pos.x < (int)p_res.x && write_pos.y < (int)p_res.y) {
-                texOut[write_pos] = result;
+        for (int wy = y0; wy < y1; ++wy) {
+            [loop]
+            for (int wx = x0; wx < x1; ++wx) {
+                texOut[int2(wx, wy)] = result;
             }
         }
     }
@@ -207,38 +248,42 @@ void jpeg_cs(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, ui
 
 do
     local floor = math.floor
-    local ceil = math.ceil
     local max = math.max
 
     local w, h = obj.w, obj.h
-    local q = (quality == 0) and 0.0 or quality
     local b_scale = max(1, floor(block_scale))
     local block_px = 8 * b_scale
 
-    obj.copybuffer("tempbuffer", "object")
+    local origin_x = floor(w * 0.5 + shift_x)
+    local origin_y = floor(h * 0.5 + shift_y)
 
-    local total_blocks_x = ceil(w / block_px) + 2
-    local total_blocks_y = ceil(h / block_px) + 2
+    local bx_min = floor(-origin_x / block_px)
+    local bx_max = floor((w - 1 - origin_x) / block_px)
+    local by_min = floor(-origin_y / block_px)
+    local by_max = floor((h - 1 - origin_y) / block_px)
 
-    local grid_w = total_blocks_x * block_px
-    local grid_h = total_blocks_y * block_px
+    local total_blocks_x = bx_max - bx_min + 1
+    local total_blocks_y = by_max - by_min + 1
 
-    local offset_x = floor((grid_w - w) * 0.5 - shift_x)
-    local offset_y = floor((grid_h - h) * 0.5 - shift_y)
+    local offset_x = -(origin_x + bx_min * block_px)
+    local offset_y = -(origin_y + by_min * block_px)
+
+    local q_mul = 2.0 - 0.02 * quality
+    local q_add = 0.02 * quality - 1.0
 
     obj.computeshader(
         "jpeg_cs",
         "object",
-        { "tempbuffer" },
+        { "object" },
         {
-            q,
             interlace,
             (compress_alpha == 1) and 1.0 or 0.0,
             b_scale,
+            0.0,
 
-            shift_x,
-            shift_y,
-            obj.alpha,
+            q_mul,
+            q_add,
+            0.0,
             0.0,
 
             w,
