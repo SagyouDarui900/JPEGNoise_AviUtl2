@@ -42,6 +42,4 @@ JPEG圧縮・YUV変換アルゴリズムは、ToTTi氏の `jpegScript` をベー
 
 * Original Author: ToTTi (MIT License)  
   https://github.com/Totti95U/jpegScript
-* AviUtl2 Port: SagyouDarui900  
-  https://github.com/SagyouDarui900/JPEGNoise_AviUtl2
 * 移植・最適化: 生成AIを利用
